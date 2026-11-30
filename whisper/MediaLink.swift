@@ -73,6 +73,11 @@ enum MediaLink {
     static func download(_ url: URL, progress: @escaping @Sendable (Double?) -> Void) async throws -> URL {
         if let refusal = refusal(for: url) { throw refusal }
         let (file, response) = try await Download.run(url, progress: progress)
+        // The checks above again, on where the redirects ended.
+        if let final = response.url, let refusal = refusal(for: final) {
+            try? FileManager.default.removeItem(at: file)
+            throw refusal
+        }
         if isMedia(response, url: url) { return try keep(file, response: response, url: url) }
 
         // A page: look for the file it plays.
@@ -84,6 +89,10 @@ enum MediaLink {
         }
         if let refusal = refusal(for: embedded) { throw refusal }
         let (second, secondResponse) = try await Download.run(embedded, progress: progress)
+        if let final = secondResponse.url, let refusal = refusal(for: final) {
+            try? FileManager.default.removeItem(at: second)
+            throw refusal
+        }
         guard isMedia(secondResponse, url: embedded) else {
             try? FileManager.default.removeItem(at: second)
             throw Failure.notMedia

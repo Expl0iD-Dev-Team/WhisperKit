@@ -14,7 +14,7 @@
 	<string>Whisper sends a notification when a long transcription finishes, so you don't have to keep the app open.</string>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
-		<string>euleryu.whisper.work.*</string>
+		<string>$(PRODUCT_BUNDLE_IDENTIFIER).work.*</string>
 	</array>
 	<key>UIBackgroundModes</key>
 	<array>

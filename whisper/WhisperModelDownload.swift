@@ -21,13 +21,30 @@ enum WhisperModelDownload {
     private static let repo = "argmaxinc/whisperkit-coreml"
     private static let endpoint = "https://huggingface.co"
 
+    /// Each repository is read at a fixed commit, not at `main`: the file
+    /// list, and the hashes every download is checked against, are then
+    /// the ones reviewed when this was pinned, whatever is pushed later.
+    /// To move to a newer commit, look it up with
+    /// `https://huggingface.co/api/models/<repo>/revision/main` and replace it here.
+    private static let pinnedRevisions: [String: String] = [
+        "argmaxinc/whisperkit-coreml": "0f63a7800b00dd0226abd051b906c246e1907482",
+        "openai/whisper-small": "973afd24965f72e36ca33b3055d56a652f456b4d",
+        "openai/whisper-large-v3": "06f233fe06e710322aca913c1bc4249a0d71fce1",
+    ]
+
     enum Failure: LocalizedError {
         case listing(Int)
         case unreadableListing
         case noFiles(String)
+        case unpinned(String)
+        case unsafePath(String)
+        case untrustedPage
 
         var errorDescription: String? {
             switch self {
+            case .unpinned(let repo): return "No pinned commit for \(repo) in this build."
+            case .unsafePath(let path): return "Hugging Face listed a file at an unsafe path (\(path)); nothing was downloaded."
+            case .untrustedPage: return "Hugging Face's listing pointed to another host; nothing was downloaded."
             case .listing(let code):  return "Hugging Face answered with error \(code) when asked for the model's files."
             case .unreadableListing:  return "Hugging Face's list of the model's files couldn't be read."
             case .noFiles(let name):  return "Hugging Face lists no files for \(name)."
@@ -92,12 +109,14 @@ enum WhisperModelDownload {
             let lfs: LFS?
         }
 
-        let revision: Revision = try await decode(URL(string: "\(endpoint)/api/models/\(repo)/revision/main?expand%5B%5D=sha")!).0
+        guard let pinned = pinnedRevisions[repo] else { throw Failure.unpinned(repo) }
+        let revision = Revision(sha: pinned)
 
         var entries: [Entry] = []
         let scope = folder.map { "/\($0)?recursive=true" } ?? ""
         var next = URL(string: "\(endpoint)/api/models/\(repo)/tree/\(revision.sha)\(scope)")
         while let url = next {
+            guard url.scheme == "https", url.host?.lowercased() == "huggingface.co" else { throw Failure.untrustedPage }
             let (page, response): ([Entry], HTTPURLResponse) = try await decode(url)
             entries += page
             next = nextPage(response)
@@ -110,7 +129,16 @@ enum WhisperModelDownload {
                 .map { $0.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0) }
                 .joined(separator: "/")
             guard let source = URL(string: "\(endpoint)/\(repo)/resolve/\(revision.sha)/\(encoded)") else { continue }
-            files.append(WeightFile(path: entry.path, bytes: entry.size, release: "", source: source))
+            // A path from the listing becomes a path on disk: nothing that
+            // could climb out of the model's folder.
+            let parts = entry.path.split(separator: "/", omittingEmptySubsequences: false)
+            guard !entry.path.hasPrefix("/"), !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else {
+                throw Failure.unsafePath(entry.path)
+            }
+            // An LFS file's oid is the SHA-256 of its bytes; any other's,
+            // its git blob id.
+            let digest: ExpectedDigest = entry.lfs.map { .sha256($0.oid) } ?? .gitBlobSHA1(entry.oid)
+            files.append(WeightFile(path: entry.path, bytes: entry.size, release: "", source: source, digest: digest))
             etags[entry.path] = entry.lfs?.oid ?? entry.oid
         }
         guard !files.isEmpty else { throw Failure.noFiles(folder ?? repo) }

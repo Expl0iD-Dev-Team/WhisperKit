@@ -1,5 +1,7 @@
 # WhisperKit
 
+> **Fork with download verification:** every model file is checked against a pinned SHA-256 before use. See [FORK-SECURITY.md](FORK-SECURITY.md).
+
 On-device speech transcription and music generation for iPhone and iPad. Nothing you record, type or create leaves the device — transcription runs on the Apple Neural Engine via [WhisperKit](https://github.com/argmaxinc/WhisperKit), and music is made by a port of [ACE-Step 1.5](https://huggingface.co/ACE-Step/Ace-Step1.5) running on the Neural Engine and GPU.
 
 > **Note:** this is the iOS/iPadOS app, released on the App Store as [WhisperKit](https://apps.apple.com/app/whisperkit/id6764759491). It is a *consumer* of the Argmax WhisperKit library, not that library itself.

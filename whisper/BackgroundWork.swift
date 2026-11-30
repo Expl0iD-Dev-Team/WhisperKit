@@ -21,8 +21,9 @@ final class BackgroundWork {
 
     /// Each task's identifier is this plus a unique suffix, registered on
     /// its own; Info.plist's BGTaskSchedulerPermittedIdentifiers permits
-    /// "euleryu.whisper.work.*".
-    private static let prefix = "euleryu.whisper.work"
+    /// "$(PRODUCT_BUNDLE_IDENTIFIER).work.*", so a fork with its own bundle
+    /// identifier needs no change here.
+    private static let prefix = (Bundle.main.bundleIdentifier ?? "euleryu.whisper") + ".work"
 
     /// One piece of work, from `begin` until `finish`.
     final class Job {

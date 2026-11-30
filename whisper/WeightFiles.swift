@@ -16,18 +16,54 @@ struct WeightFile {
     var contents: [(path: String, bytes: Int64)] = []
     /// Where the file is published, when that isn't `release`.
     var source: URL? = nil
+    /// The hash a file from elsewhere than this repository's releases must
+    /// have, as its host lists it (Hugging Face). Release assets are pinned
+    /// in `WeightDigests` instead.
+    var digest: ExpectedDigest? = nil
 
     var isArchive: Bool { !contents.isEmpty }
 
     /// Bytes on disk once in place.
     var installedBytes: Int64 { isArchive ? contents.reduce(0) { $0 + $1.bytes } : bytes }
 
+    /// What the downloaded file must hash to; nil when nothing is pinned for
+    /// it, and then it is not downloaded at all.
+    var expectedDigest: ExpectedDigest? {
+        if let digest { return digest }
+        let key: String
+        if let source {
+            let root = Self.releaseRoot + "/"
+            guard source.absoluteString.hasPrefix(root),
+                  let name = String(source.absoluteString.dropFirst(root.count)).removingPercentEncoding
+            else { return nil }
+            key = name
+        } else {
+            key = "\(release)/\(path)"
+        }
+        guard let pinned = WeightDigests.releases[key], pinned.bytes == bytes else { return nil }
+        return .sha256(pinned.sha256)
+    }
+
+    /// Downloaded, the right size, and matched against its hash.
     func isPresent(in directory: URL) -> Bool {
+        hasExpectedSize(in: directory) && isVerified(in: directory)
+    }
+
+    /// On disk at the published size, whether or not it was hashed yet.
+    func hasExpectedSize(in directory: URL) -> Bool {
         func size(_ path: String) -> Int64 {
             Int64((try? directory.appendingPathComponent(path)
                 .resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? -1)
         }
         return isArchive ? contents.allSatisfy { size($0.path) == $0.bytes } : size(path) == bytes
+    }
+
+    /// Hashed and found to match. An archive's files carry its digest once
+    /// it was checked and unpacked.
+    func isVerified(in directory: URL) -> Bool {
+        guard let expected = expectedDigest else { return false }
+        let paths = isArchive ? contents.map(\.path) : [path]
+        return paths.allSatisfy { WeightVerifier.isMarked(directory.appendingPathComponent($0), as: expected) }
     }
 
     /// Top-level names under the weights directory that `files` occupy.
@@ -95,13 +131,36 @@ enum WeightFetcher {
             try FileManager.default.createDirectory(at: batch.directory, withIntermediateDirectories: true)
             if let expected = batch.expected { removeUnused(in: batch.directory, keeping: expected) }
 
+            // Nothing is fetched that has no hash to be checked against.
+            if let unpinned = batch.files.first(where: { $0.expectedDigest == nil && !$0.isPresent(in: batch.directory) }) {
+                throw WeightFetchError.unpinned(unpinned.path)
+            }
+
             // An archive that finished downloading while the app was closed
-            // is already here whole; it only needs unpacking.
+            // is already here whole; it only needs checking and unpacking.
             for file in batch.files where file.isArchive && !file.isPresent(in: batch.directory) {
                 let archive = batch.directory.appendingPathComponent(file.path)
                 guard (try? archive.resourceValues(forKeys: [.fileSizeKey]))?.fileSize == Int(file.bytes) else { continue }
+                note("Checking")
+                do {
+                    try await verify(file, at: archive)
+                } catch WeightFetchError.digestMismatch {
+                    continue  // deleted; downloaded again below
+                }
                 note("Unpacking")
                 try await unpack(file, at: archive, into: batch.directory)
+            }
+
+            // Likewise a file that arrived while the app was closed, or one
+            // from before downloads were hashed: the right size, not checked.
+            for file in batch.files where !file.isArchive && file.hasExpectedSize(in: batch.directory)
+                && !file.isVerified(in: batch.directory) {
+                note("Checking")
+                do {
+                    try await verify(file, at: batch.directory.appendingPathComponent(file.path))
+                } catch WeightFetchError.digestMismatch {
+                    continue  // deleted; downloaded again below
+                }
             }
         }
 
@@ -135,19 +194,31 @@ enum WeightFetcher {
         tally.show(missing[0].file.path)
         try await withThrowingTaskGroup(of: Void.self) { group in
             for (file, directory) in missing {
-                guard let remote = file.downloadURL else { throw WeightFetchError.badURL(file.path) }
+                guard let remote = file.downloadURL, TrustedHosts.allows(remote) else {
+                    throw WeightFetchError.badURL(file.path)
+                }
                 let destination = directory.appendingPathComponent(file.path)
                 group.addTask {
                     // Interruptions are resumed inside the service; what
                     // reaches here has failed repeatedly or been cancelled.
-                    try await WeightDownloadService.shared.download(
+                    let response = try await WeightDownloadService.shared.download(
                         from: remote, to: destination,
                         progress: { update in Task { @MainActor in tally.received(update.received, for: file.path) } },
                         status: { line in Task { @MainActor in tally.status(line, for: file.path) } })
+                    // Where the redirects ended, when the transfer finished in
+                    // this run (one finished while the app was closed has no
+                    // answer to look at; its hash is still checked below).
+                    if let response, !TrustedHosts.allows(response.url) {
+                        try? FileManager.default.removeItem(at: destination)
+                        throw WeightFetchError.untrustedRedirect(file.path)
+                    }
                     let written = (try? destination.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
                     guard Int64(written) == file.bytes else {
                         throw WeightFetchError.wrongSize(file.path, Int64(written), file.bytes)
                     }
+                    await tally.status("Checking", for: file.path)
+                    try await verify(file, at: destination)
+                    await tally.status(nil, for: file.path)
                     if file.isArchive {
                         await tally.status("Unpacking", for: file.path)
                         try await unpack(file, at: destination, into: directory)
@@ -162,12 +233,36 @@ enum WeightFetcher {
 
     /// Unpacks an archive off the main thread, deletes it, and checks that
     /// everything it holds arrived.
+    ///
+    /// Only an archive whose hash already matched gets here. What it
+    /// unpacked is then marked with that hash, which is what later shows
+    /// the files came from a checked archive.
     private static func unpack(_ file: WeightFile, at archive: URL, into directory: URL) async throws {
+        guard let expected = file.expectedDigest,
+              WeightVerifier.isMarked(archive, as: expected) else { throw WeightFetchError.unpinned(file.path) }
+        let contents = file.contents.map { directory.appendingPathComponent($0.path) }
         try await Task.detached(priority: .userInitiated) {
+            // Left from an unchecked earlier unpack: replaced, never reused.
+            for url in contents { try? FileManager.default.removeItem(at: url) }
             try WeightArchive.unpack(archive, into: directory)
+            for url in contents where FileManager.default.fileExists(atPath: url.path) {
+                try WeightVerifier.mark(url, as: expected)
+            }
         }.value
         try? FileManager.default.removeItem(at: archive)
         guard file.isPresent(in: directory) else { throw WeightFetchError.unpackFailed(file.path) }
+    }
+
+    /// Hashes a downloaded file off the main thread and marks it checked;
+    /// a file that doesn't match is deleted and the error thrown.
+    private static func verify(_ file: WeightFile, at url: URL) async throws {
+        guard let expected = file.expectedDigest else { throw WeightFetchError.unpinned(file.path) }
+        if WeightVerifier.isMarked(url, as: expected) { return }
+        let name = file.path
+        try await Task.detached(priority: .userInitiated) {
+            try WeightVerifier.verify(url, expected: expected, name: name)
+            try WeightVerifier.mark(url, as: expected)
+        }.value
     }
 
     /// Progress across files downloading at once: bytes summed over all of
@@ -243,10 +338,22 @@ enum WeightFetchError: LocalizedError {
     case badURL(String)
     case wrongSize(String, Int64, Int64)
     case unpackFailed(String)
+    case unpinned(String)
+    case digestMismatch(String)
+    case unrecordable(String)
+    case untrustedRedirect(String)
 
     var errorDescription: String? {
         switch self {
-        case .badURL(let name):     return "No download address for \(name)."
+        case .badURL(let name):     return "No trusted download address for \(name)."
+        case .unpinned(let name):
+            return "\(name) has no pinned SHA-256 in this build, so it was not downloaded. Run tools/update_weight_digests.py and rebuild."
+        case .digestMismatch(let name):
+            return "\(name) did not match its pinned SHA-256 and was deleted. The file on the server is not the one this build trusts."
+        case .unrecordable(let name):
+            return "\(name) was checked but the result could not be saved."
+        case .untrustedRedirect(let name):
+            return "The download of \(name) was redirected to a host this build doesn't trust, and was stopped."
         case .unpackFailed(let name):
             return "\(name) downloaded but did not unpack completely. Try again to fetch it anew."
         case .wrongSize(let name, let got, let want):
